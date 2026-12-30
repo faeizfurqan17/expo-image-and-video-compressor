@@ -4,6 +4,8 @@ import type { CompressOptions, CompressionProgressPayload, ImageCompressOptions 
 
 export * from './BayutVideoCompressor.types';
 
+const activeSessions = new Set<string>();
+
 /**
  * Compress a video with hardware-accelerated encoding.
  *
@@ -32,7 +34,8 @@ export async function compress(
     onProgress?: (progress: number) => void,
 ): Promise<string> {
     let subscription: NativeEventSubscription | undefined;
-    const uuid = options?.uuid || Math.random().toString(36).substring(7);
+    const { getCancellationId, ...nativeOptions } = options ?? {};
+    const uuid = nativeOptions.uuid || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
     try {
         const opts: CompressOptions = {
@@ -41,9 +44,10 @@ export async function compress(
             speed: 'ultrafast',
             minimumFileSizeForCompress: 0,
             progressDivider: 0,
-            ...options,
+            ...nativeOptions,
             uuid,
         };
+        activeSessions.add(uuid);
 
         if (onProgress) {
             subscription = BayutVideoCompressorModule.addListener(
@@ -56,13 +60,11 @@ export async function compress(
             );
         }
 
-        if (opts.getCancellationId) {
-            opts.getCancellationId(uuid);
-        }
+        getCancellationId?.(uuid);
 
-        const result = await BayutVideoCompressorModule.compress(fileUrl, opts);
-        return result;
+        return await BayutVideoCompressorModule.compress(fileUrl, opts);
     } finally {
+        activeSessions.delete(uuid);
         subscription?.remove();
     }
 }
@@ -106,10 +108,11 @@ export async function compressImage(
 }
 
 /**
- * Cancel an ongoing compression.
+ * Cancel an ongoing compression. Does nothing if it has already finished.
  * @param uuid - The cancellation ID received from getCancellationId
  */
 export function cancel(uuid: string): void {
+    if (!activeSessions.has(uuid)) return;
     BayutVideoCompressorModule.cancel(uuid);
 }
 

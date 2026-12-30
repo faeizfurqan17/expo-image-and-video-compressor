@@ -13,11 +13,14 @@ import java.nio.FloatBuffer
  * OutputSurface handles the decoder→encoder surface-to-surface pipeline.
  * Decoded frames are rendered as an OpenGL texture, then drawn to the
  * encoder's input surface — achieving zero-copy GPU-accelerated transfer.
+ *
+ * @param downscale How much bigger the source is than the output
  */
 class OutputSurface(
     private val encoderInputSurface: Surface,
     private val width: Int,
-    private val height: Int
+    private val height: Int,
+    private val downscale: Float = 1f
 ) : SurfaceTexture.OnFrameAvailableListener {
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -37,13 +40,21 @@ class OutputSurface(
     private val callbackHandler = Handler(callbackThread.looper)
 
     init {
-        setupEgl()
-        textureRenderer = TextureRenderer()
-        textureRenderer!!.surfaceCreated()
-        surfaceTexture = SurfaceTexture(textureRenderer!!.textureId)
-        // Use dedicated handler thread for callbacks — critical for reliability
-        surfaceTexture!!.setOnFrameAvailableListener(this, callbackHandler)
-        surface = Surface(surfaceTexture)
+        try {
+            setupEgl()
+            // One bilinear tap only covers 2x2 source pixels. Beyond that, detail would be skipped
+            // and flicker, which looks bad and costs the encoder a lot of bits.
+            val spread = if (downscale > 2f) 0.12f else 0f
+            textureRenderer = TextureRenderer(spread / width, spread / height)
+            textureRenderer!!.surfaceCreated()
+            surfaceTexture = SurfaceTexture(textureRenderer!!.textureId)
+            // Use dedicated handler thread for callbacks — critical for reliability
+            surfaceTexture!!.setOnFrameAvailableListener(this, callbackHandler)
+            surface = Surface(surfaceTexture)
+        } catch (e: Throwable) {
+            release()
+            throw e
+        }
     }
 
     private fun setupEgl() {
@@ -53,19 +64,26 @@ class OutputSurface(
         val version = IntArray(2)
         EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
 
-        val configAttribs = intArrayOf(
+        fun configAttribs(recordable: Boolean) = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_ALPHA_SIZE, 8,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            if (recordable) EGL_RECORDABLE_ANDROID else EGL14.EGL_NONE, 1,
             EGL14.EGL_NONE
         )
 
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)
+        // Some devices only accept "recordable" surfaces as encoder input, others don't have the flag
+        for (recordable in listOf(true, false)) {
+            if (numConfigs[0] == 0) {
+                EGL14.eglChooseConfig(eglDisplay, configAttribs(recordable), 0, configs, 0, 1, numConfigs, 0)
+            }
+        }
+        if (numConfigs[0] == 0) throw RuntimeException("Unable to find an EGL config")
 
         val contextAttribs = intArrayOf(
             EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
@@ -81,7 +99,10 @@ class OutputSurface(
             eglDisplay, configs[0], encoderInputSurface, surfaceAttribs, 0
         )
 
-        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+            throw RuntimeException("Unable to set up EGL: ${EGL14.eglGetError()}")
+        }
+        GLES20.glViewport(0, 0, width, height)
     }
 
     fun awaitNewImage() {
@@ -89,7 +110,7 @@ class OutputSurface(
             while (!frameAvailable) {
                 frameSyncObject.wait(10_000)
                 if (!frameAvailable) {
-                    throw RuntimeException("Timeout waiting for frame")
+                    throw IllegalStateException("Timeout waiting for frame")
                 }
             }
             frameAvailable = false
@@ -141,12 +162,18 @@ class OutputSurface(
 
         callbackThread.quitSafely()
     }
+
+    private companion object {
+        /** Not part of the SDK, see EGL_ANDROID_recordable. */
+        const val EGL_RECORDABLE_ANDROID = 0x3142
+    }
 }
 
 /**
  * Renders an external OES texture to the current surface using OpenGL ES 2.0.
+ * With a spread above 0, every output pixel is the average of 4 samples that are this far from its center.
  */
-class TextureRenderer {
+class TextureRenderer(private val spreadX: Float, private val spreadY: Float) {
     private val TRIANGLE_VERTICES_DATA = floatArrayOf(
         // X, Y, Z, U, V
         -1.0f, -1.0f, 0f, 0f, 0f,
@@ -158,22 +185,37 @@ class TextureRenderer {
     private val VERTEX_SHADER = """
         uniform mat4 uMVPMatrix;
         uniform mat4 uSTMatrix;
+        uniform vec2 uSpread;
         attribute vec4 aPosition;
         attribute vec4 aTextureCoord;
-        varying vec2 vTextureCoord;
+        varying highp vec2 vCoord0;
+        varying highp vec2 vCoord1;
+        varying highp vec2 vCoord2;
+        varying highp vec2 vCoord3;
+        vec2 at(float x, float y) {
+            return (uSTMatrix * (aTextureCoord + vec4(uSpread * vec2(x, y), 0.0, 0.0))).xy;
+        }
         void main() {
             gl_Position = uMVPMatrix * aPosition;
-            vTextureCoord = (uSTMatrix * aTextureCoord).xy;
+            vCoord0 = at(-1.0, -1.0);
+            vCoord1 = at(1.0, -1.0);
+            vCoord2 = at(-1.0, 1.0);
+            vCoord3 = at(1.0, 1.0);
         }
     """.trimIndent()
 
+    private val multiSample = spreadX > 0f
     private val FRAGMENT_SHADER = """
         #extension GL_OES_EGL_image_external : require
         precision mediump float;
-        varying vec2 vTextureCoord;
+        varying highp vec2 vCoord0;
+        varying highp vec2 vCoord1;
+        varying highp vec2 vCoord2;
+        varying highp vec2 vCoord3;
         uniform samplerExternalOES sTexture;
         void main() {
-            gl_FragColor = texture2D(sTexture, vTextureCoord);
+            ${if (multiSample) """gl_FragColor = 0.25 * (texture2D(sTexture, vCoord0) + texture2D(sTexture, vCoord1)
+                + texture2D(sTexture, vCoord2) + texture2D(sTexture, vCoord3));""" else "gl_FragColor = texture2D(sTexture, vCoord0);"}
         }
     """.trimIndent()
 
@@ -184,6 +226,7 @@ class TextureRenderer {
     private var program = 0
     private var muMVPMatrixHandle = 0
     private var muSTMatrixHandle = 0
+    private var muSpreadHandle = 0
     private var maPositionHandle = 0
     private var maTextureHandle = 0
     var textureId = -1
@@ -203,6 +246,7 @@ class TextureRenderer {
         maTextureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
         muMVPMatrixHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
         muSTMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
+        muSpreadHandle = GLES20.glGetUniformLocation(program, "uSpread")
 
         val textures = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
@@ -238,6 +282,7 @@ class TextureRenderer {
 
         GLES20.glUniformMatrix4fv(muMVPMatrixHandle, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(muSTMatrixHandle, 1, false, stMatrix, 0)
+        GLES20.glUniform2f(muSpreadHandle, spreadX, spreadY)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 

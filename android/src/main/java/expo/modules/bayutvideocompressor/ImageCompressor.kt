@@ -1,21 +1,25 @@
 package expo.modules.bayutvideocompressor
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Bitmap.CompressFormat
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import android.util.Log
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
- * Image compressor: load → orient → resize → compress → EXIF copy → save.
+ * Image compressor: decode at reduced size → orient and resize → compress → EXIF copy → save.
  */
 object ImageCompressor {
     private const val TAG = "ImageCompressor"
@@ -36,8 +40,6 @@ object ImageCompressor {
         ExifInterface.TAG_GPS_LONGITUDE_REF,
         ExifInterface.TAG_GPS_PROCESSING_METHOD,
         ExifInterface.TAG_GPS_TIMESTAMP,
-        ExifInterface.TAG_IMAGE_LENGTH,
-        ExifInterface.TAG_IMAGE_WIDTH,
         ExifInterface.TAG_ISO_SPEED_RATINGS,
         ExifInterface.TAG_MAKE,
         ExifInterface.TAG_MODEL,
@@ -56,149 +58,148 @@ object ImageCompressor {
      * Main entry point: compress an image.
      * Returns the URI of the compressed image, or the original if compression didn't reduce size.
      */
-    fun compress(value: String, config: ImageCompressConfig, cacheDir: File): String {
-        Log.i(TAG, "Compressing image: maxWidth=${config.maxWidth}, maxHeight=${config.maxHeight}, quality=${config.quality}, output=${config.output}")
-
-        // 1. Load bitmap
-        val imagePath = resolveFilePath(value, config.input)
-        val originalBitmap = if (config.input == "base64") {
-            decodeBase64(value)
-        } else {
-            loadFromPath(imagePath!!)
-        } ?: throw IllegalArgumentException("Failed to load image from: $value")
-
-        // 2. Correct orientation
-        val orientedBitmap = if (config.input == "uri" && imagePath != null) {
-            correctOrientation(originalBitmap, imagePath)
-        } else {
-            originalBitmap
+    fun compress(context: Context, value: String, config: ImageCompressConfig): String {
+        val isPng = config.output == "png"
+        val uri = if (config.input == "base64") null else parseFileUri(value)
+        val bytes = if (uri == null) decodeBase64(value) else null
+        val open: () -> InputStream = {
+            bytes?.inputStream() ?: context.contentResolver.openInputStream(uri!!)
+                ?: throw CompressionException("Failed to load image from: $value")
         }
 
-        // 3. Resize
-        val resizedBitmap = resize(orientedBitmap, config.maxWidth, config.maxHeight)
+        val exif = readExif(open)
+        val bitmap = decode(open, exif, config, opaque = !isPng)
 
-        // 4. Compress to bytes
-        val outputStream = compressBitmap(resizedBitmap, config.output, config.quality)
-
-        // 5. Write to cache file
-        val extension = if (config.output == "png") "png" else "jpg"
-        val outputFile = File(cacheDir, "compressed_img_${System.currentTimeMillis()}.$extension")
-        FileOutputStream(outputFile).use { fos ->
-            outputStream.writeTo(fos)
-        }
-
-        // 6. Copy EXIF metadata
-        if (config.input == "uri" && imagePath != null) {
-            copyExifInfo(imagePath, outputFile.absolutePath)
-        }
-
-        // 7. Check if compressed is smaller than original
-        if (config.input == "uri" && imagePath != null) {
-            val originalSize = File(imagePath).length()
-            val compressedSize = outputFile.length()
-            if (compressedSize >= originalSize) {
-                Log.i(TAG, "Compressed ($compressedSize) >= original ($originalSize), returning original")
-                outputFile.delete()
-                return "file://$imagePath"
-            }
-        }
-
-        val resultUri = "file://${outputFile.absolutePath}"
-        Log.i(TAG, "Compressed to: $resultUri (${outputFile.length()} bytes)")
-        return resultUri
-    }
-
-    private fun resolveFilePath(value: String, input: String): String? {
-        if (input == "base64") return null
-        val uri = Uri.parse(value)
-        return uri.path
-    }
-
-    private fun decodeBase64(value: String): Bitmap? {
-        val cleanValue = value.replace(Regex("^data:image/.*;(?:charset=.{3,5};)?base64,"), "")
-        val data = Base64.decode(cleanValue, Base64.DEFAULT)
-        return BitmapFactory.decodeByteArray(data, 0, data.size)
-    }
-
-    private fun loadFromPath(path: String): Bitmap? {
-        return BitmapFactory.decodeFile(path)
-    }
-
-    private fun correctOrientation(bitmap: Bitmap, imagePath: String): Bitmap {
-        return try {
-            val exif = ExifInterface(imagePath)
-            val orientation = exif.getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-            val matrix = Matrix()
-            when (orientation) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                else -> return bitmap
-            }
-            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to correct orientation", e)
-            bitmap
-        }
-    }
-
-    private fun resize(bitmap: Bitmap, maxWidth: Int, maxHeight: Int): Bitmap {
-        val width = bitmap.width.toFloat()
-        val height = bitmap.height.toFloat()
-
-        // Only resize if image exceeds bounds
-        if (width <= maxWidth && height <= maxHeight) return bitmap
-
-        val scale: Float = if (width > height) {
-            maxWidth.toFloat() / width
-        } else {
-            maxHeight.toFloat() / height
-        }
-
-        val newWidth = (width * scale).toInt()
-        val newHeight = (height * scale).toInt()
-
-        val scaledBitmap = Bitmap.createBitmap(newWidth, newHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(scaledBitmap)
-        val scaleMatrix = Matrix()
-        scaleMatrix.setScale(scale, scale, 0f, 0f)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        paint.isDither = true
-        paint.isAntiAlias = true
-        paint.isFilterBitmap = true
-        canvas.drawBitmap(bitmap, scaleMatrix, paint)
-        return scaledBitmap
-    }
-
-    private fun compressBitmap(bitmap: Bitmap, output: String, quality: Float): ByteArrayOutputStream {
-        val stream = ByteArrayOutputStream()
-        if (output == "png") {
-            bitmap.compress(CompressFormat.PNG, 100, stream)
-        } else {
-            bitmap.compress(CompressFormat.JPEG, (quality * 100).toInt(), stream)
-        }
-        return stream
-    }
-
-    private fun copyExifInfo(sourcePath: String, destPath: String) {
+        val outputFile = File(context.cacheDir, "compressed_img_${UUID.randomUUID()}.${if (isPng) "png" else "jpg"}")
         try {
-            val sourceExif = ExifInterface(sourcePath)
-            val destExif = ExifInterface(destPath)
-            for (tag in EXIF_TAGS) {
-                val destValue = destExif.getAttribute(tag)
-                if (destValue == null) {
-                    val sourceValue = sourceExif.getAttribute(tag)
-                    if (sourceValue != null) {
-                        destExif.setAttribute(tag, sourceValue)
-                    }
+            outputFile.outputStream().buffered().use { stream ->
+                val format = if (isPng) CompressFormat.PNG else CompressFormat.JPEG
+                val quality = (config.quality * 100).roundToInt().coerceIn(0, 100)
+                if (!bitmap.compress(format, quality, stream)) throw CompressionException("Failed to encode image")
+            }
+            if (uri != null && exif != null) copyExif(exif, outputFile)
+
+            // Return the original if compressing didn't help
+            if (uri != null) {
+                val originalSize = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0
+                if (originalSize > 0 && outputFile.length() >= originalSize) {
+                    outputFile.delete()
+                    return uri.toString()
                 }
             }
-            destExif.saveAttributes()
+        } catch (e: Throwable) {
+            outputFile.delete()
+            throw e
+        } finally {
+            bitmap.recycle()
+        }
+        return "file://${outputFile.absolutePath}"
+    }
+
+    private fun decodeBase64(value: String): ByteArray =
+        Base64.decode(value.replace(Regex("^data:image/.*;(?:charset=.{3,5};)?base64,"), ""), Base64.DEFAULT)
+
+    private fun decode(
+        open: () -> InputStream, exif: ExifInterface?, config: ImageCompressConfig, opaque: Boolean,
+    ): Bitmap {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        open().use { BitmapFactory.decodeStream(it, null, options) }
+        if (options.outWidth <= 0 || options.outHeight <= 0) throw CompressionException("Failed to load image")
+
+        val matrix = orientationMatrix(exif)
+        val isRotated = matrix.values()[Matrix.MSCALE_X] == 0f
+        val width = if (isRotated) options.outHeight else options.outWidth
+        val height = if (isRotated) options.outWidth else options.outHeight
+        val scale = minOf(1f, config.maxWidth.toFloat() / width, config.maxHeight.toFloat() / height)
+        val targetWidth = (width * scale).roundToInt().coerceAtLeast(1)
+        val targetHeight = (height * scale).roundToInt().coerceAtLeast(1)
+
+        // JPEG can be decoded at 1/2, 1/4 or 1/8 size directly, which is faster and needs a fraction of
+        // the memory. For other formats this would just skip pixels.
+        options.inJustDecodeBounds = false
+        if (options.outMimeType == "image/jpeg") {
+            var sample = 1
+            while (sample < 8 && scale * sample * 2 <= 1f) sample *= 2
+            options.inSampleSize = sample
+        }
+        var bitmap = open().use { BitmapFactory.decodeStream(it, null, options) }
+            ?: throw CompressionException("Failed to decode image")
+
+        // Bilinear filtering looks sharp up to a factor of 4, but skips too many pixels beyond that
+        val longTarget = maxOf(targetWidth, targetHeight)
+        while (maxOf(bitmap.width, bitmap.height) >= longTarget * 4) {
+            val half = Bitmap.createScaledBitmap(
+                bitmap, (bitmap.width / 2).coerceAtLeast(1), (bitmap.height / 2).coerceAtLeast(1), true,
+            )
+            bitmap.recycle()
+            bitmap = half
+        }
+
+        val fillBackground = opaque && bitmap.hasAlpha()
+        if (matrix.isIdentity && !fillBackground && bitmap.width == targetWidth && bitmap.height == targetHeight) {
+            return bitmap
+        }
+
+        // Rotate and scale in one step: center on the origin, orient, scale, move to the center of the target
+        val transform = Matrix().apply {
+            postTranslate(-bitmap.width / 2f, -bitmap.height / 2f)
+            postConcat(matrix)
+            postScale(
+                targetWidth.toFloat() / (if (isRotated) bitmap.height else bitmap.width),
+                targetHeight.toFloat() / (if (isRotated) bitmap.width else bitmap.height),
+            )
+            postTranslate(targetWidth / 2f, targetHeight / 2f)
+        }
+        val result = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(result)
+        // JPEG has no transparency, which would turn black
+        if (fillBackground) canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(bitmap, transform, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+        bitmap.recycle()
+        return result
+    }
+
+    private fun Matrix.values() = FloatArray(9).also { getValues(it) }
+
+    private fun orientationMatrix(exif: ExifInterface?) = Matrix().apply {
+        when (exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> setScale(-1f, -1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> setValues(floatArrayOf(0f, 1f, 0f, 1f, 0f, 0f, 0f, 0f, 1f))
+            ExifInterface.ORIENTATION_ROTATE_90 -> setValues(floatArrayOf(0f, -1f, 0f, 1f, 0f, 0f, 0f, 0f, 1f))
+            ExifInterface.ORIENTATION_TRANSVERSE -> setValues(floatArrayOf(0f, -1f, 0f, -1f, 0f, 0f, 0f, 0f, 1f))
+            ExifInterface.ORIENTATION_ROTATE_270 -> setValues(floatArrayOf(0f, 1f, 0f, -1f, 0f, 0f, 0f, 0f, 1f))
+        }
+    }
+
+    private fun readExif(open: () -> InputStream): ExifInterface? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+        return try {
+            open().use { ExifInterface(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to read EXIF info", e)
+            null
+        }
+    }
+
+    private fun copyExif(source: ExifInterface, file: File) {
+        try {
+            val target = ExifInterface(file.absolutePath)
+            for (tag in EXIF_TAGS) {
+                if (target.getAttribute(tag) == null) {
+                    source.getAttribute(tag)?.let { target.setAttribute(tag, it) }
+                }
+            }
+            target.saveAttributes()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to copy EXIF info", e)
         }
     }
+}
+
+/** Accepts file:// and content:// URIs as well as plain paths. */
+internal fun parseFileUri(value: String): Uri {
+    if (value.isBlank()) throw CompressionException("The file URI is empty")
+    return if (value.startsWith("/")) Uri.fromFile(File(value)) else Uri.parse(value)
 }

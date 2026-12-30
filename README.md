@@ -22,7 +22,8 @@
 ## Table of Contents
 
 - [Why This Package?](#why-this-package)
-- [Upgrading to v1.0.1](#upgrading-to-v101)
+- [Benchmarks](#benchmarks)
+- [Upgrading to v2.0.0](#upgrading-to-v200)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [API Reference](#api-reference)
@@ -49,7 +50,9 @@ Most React Native compression libraries either depend on FFmpeg (adding ~9 MB to
 | True Expo Module (no config plugin) | **Yes** | No | Yes |
 | Video compression | **H.264 + HEVC** | H.264 only | No |
 | Image compression | **Yes** | Yes | Resize only |
-| Full hardware acceleration | **Yes** | Partial | No |
+| Hardware-accelerated video | **Yes** | Yes | No |
+| Adjustable frame rate (`fps`) | **Yes** | No | No |
+| Reports damaged or half-downloaded videos | **Yes** | iOS only | No |
 | HEVC / H.265 support | **Yes** | No | No |
 | Zero config in managed workflow | **Yes** | No | Yes |
 | Speed presets (ultrafast / fast / balanced) | **Yes** | No | No |
@@ -57,20 +60,69 @@ Most React Native compression libraries either depend on FFmpeg (adding ~9 MB to
 | Mid-flight cancellation | **Yes** | Yes | No |
 | iOS background task support | **Yes** | Yes | No |
 | EXIF metadata preservation | **Yes** | Yes | No |
-| Audio pass-through (no re-encode) | **Yes** | Yes | No |
-| APK size impact | **~50 KB** | ~50 KB | Part of Expo |
+| Audio pass-through (no re-encode) | **Yes** | Android only | No |
 
 ---
 
-## Upgrading to v1.0.1
+## Benchmarks
 
-If you're on an older version (0.2.x or 0.3.x), upgrade to receive automatic compatible updates going forward:
+### Compared to react-native-compressor
+
+<img src="https://raw.githubusercontent.com/faeizfurqan17/expo-image-and-video-compressor/main/docs/images/speed.png" alt="Bar chart of the time to compress a 10 second video on iOS and Android with this package and react-native-compressor. The numbers are in the table below." width="800" />
+
+Both packages compressed the same 10 second videos to 720p with a target of 1.5 Mbps. [VMAF](https://github.com/Netflix/vmaf) scores how close a video looks to the original, up to 100.
+
+| Test | Time, this package | Time, react-native-compressor | VMAF, this package | VMAF, react-native-compressor |
+|------|:---:|:---:|:---:|:---:|
+| iOS, 4K 30 fps | **3.4 s** | 3.8 s | **98.1** | 97.6 |
+| iOS, 1080p 60 to 30 fps | **1.9 s** | 2.2 s | **98.8** | 98.3 |
+| iOS, 1080p 30 fps | 1.3 s | **1.2 s** | **96.0** | 95.9 |
+| Android, 4K 30 fps | **4.7 s** | 5.3 s | 98.1 | 98.1 |
+| Android, 1080p 60 fps | **5.4 s** | 6.4 s | 94.3 | 94.3 |
+| Android, 1080p 30 fps | **2.8 s** | 3.0 s | 93.1 | 93.1 |
+
+### Compared to version 1.0.2
+
+<img src="https://raw.githubusercontent.com/faeizfurqan17/expo-image-and-video-compressor/main/docs/images/quality.png" alt="Bar chart of iOS video quality with default settings. 4K source: 90.6, before 88.3. 1080p 60 fps source: 78.1, before 68.2. 1080p 30 fps source: 83.8, before 82.6." width="800" />
+
+<details>
+<summary>How this was measured</summary>
+
+- Version 2.0.0 of this package and version 2.0.6 of react-native-compressor, in the same release build on Expo SDK 58.
+- iPhone 17 Pro simulator (iOS 26.1) and Pixel 9 Pro emulator (Android 16), on the same Mac. The emulator has no hardware encoder, so its times are for software encoding. **Expect different times on real devices.**
+- Times are the median of 3 runs, with the two packages taking turns.
+- Frame rates were matched, because the defaults differ: with 60 fps videos, react-native-compressor outputs 30 fps on iOS and 60 fps on Android, this package 60 fps on iOS and 30 fps on Android.
+
+</details>
+
+---
+
+## Upgrading to v2.0.0
 
 ```bash
 npm install expo-image-and-video-compressor@latest
 ```
 
-> **Why upgrade?** Versions below 1.0.1 use `0.x` semver, which means `npm install` won't auto-update across minor versions (e.g. `^0.2.0` won't resolve to `0.3.x`). Starting from 1.0.1, `^1.0.1` will correctly receive all future compatible updates. The API is fully stable — no breaking changes from 0.3.1.
+No code changes are needed, and Expo SDK 51 and later are still supported. Since this is a new major version, `npm update` will not install it on its own. Rebuild your app after installing, since the native code has changed.
+
+**Fixed**
+
+- **iOS, Expo SDK 56+:** `maxSize`, `bitrate`, `maxWidth`, `maxHeight` and `progressDivider` were ignored and always used their default.
+- **iOS:** compressed images lost the camera make, model and exposure info.
+- **iOS:** an empty or invalid URI crashed the app. It now rejects the promise.
+- **Android:** videos below 500 kbps failed, as did videos with an audio format that MP4 files can't contain (PCM, Opus, ...). These are now converted to AAC.
+- **Android:** async functions of other Expo modules were blocked while a video was compressed.
+- **Android:** `progressDivider` had no effect.
+- Damaged and partially downloaded videos were returned as a shortened "success". They now reject the promise.
+- `maxWidth` and `maxHeight` are both respected for images. Previously, only the longer side was limited.
+
+**Improved**
+
+- **iOS:** faster 4K compression, better quality at the same bitrate, and AAC audio is copied without re-encoding.
+- **iOS:** images are only encoded once, so they no longer lose quality twice.
+- **Android:** compressed videos can start playing before they are fully downloaded.
+- **Android:** if a hardware decoder fails, the software decoder is tried. If an encoder rejects the settings, simpler ones are tried.
+- New `fps` option.
 
 ---
 
@@ -193,11 +245,12 @@ Compresses a video file using the device's hardware encoder.
 |--------|------|---------|-------------|
 | `bitrate` | `number` | Auto | Target bitrate in bits per second. Auto-calculated from resolution when omitted. |
 | `maxSize` | `number` | `1080` | Maximum output dimension (width or height) in pixels. Aspect ratio is preserved. |
-| `codec` | `'h264' \| 'hevc'` | `'h264'` | Output video codec. HEVC produces ~40% smaller files but requires iOS 11+ / Android 5+. |
+| `codec` | `'h264' \| 'hevc'` | `'h264'` | Output video codec. HEVC produces ~40% smaller files but requires a device with an HEVC encoder. |
 | `speed` | `'ultrafast' \| 'fast' \| 'balanced'` | `'ultrafast'` | Encoding speed preset. Faster = larger file, slower = better compression ratio. |
-| `minimumFileSizeForCompress` | `number` | `0` | Skip compression if the source file is smaller than this value (in bytes). |
+| `fps` | `number` | `30` on Android, `60` on iOS | Maximum output frame rate. Frames are dropped if the source is faster, never added. |
+| `minimumFileSizeForCompress` | `number` | `0` | Return the source file as it is if it is not larger than this value, **in megabytes**. |
 | `getCancellationId` | `(id: string) => void` | — | Callback that receives a unique ID. Pass this ID to `cancel()` to abort compression. |
-| `progressDivider` | `number` | `0` | Throttle progress events. `0` = report every frame, `5` = report every 5%. |
+| `progressDivider` | `number` | `0` | Throttle progress events. `0` = report every 1%, `5` = report every 5%. |
 
 **Returns:** `Promise<string>` — File URI of the compressed video.
 
@@ -297,7 +350,7 @@ const result = await compress(videoUri, {
 });
 ```
 
-> **Compatibility:** HEVC encoding requires iOS 11+ and Android 5.0+ (API 21+). All modern devices support it.
+> **Compatibility:** nearly all modern devices have an HEVC encoder. On Android devices without one, the promise is rejected.
 
 ### Compress Before Upload
 
@@ -336,7 +389,7 @@ Avoid unnecessary compression on files that are already small:
 
 ```ts
 const result = await compress(videoUri, {
-  minimumFileSizeForCompress: 5_000_000, // Skip if under 5 MB
+  minimumFileSizeForCompress: 5, // Skip if 5 MB or smaller
 });
 ```
 
@@ -348,11 +401,11 @@ const result = await compress(videoUri, {
 |---------|-------------|
 | **H.264 & HEVC encoding** | Hardware-accelerated video encoding via platform APIs |
 | **Image compression** | JPEG and PNG compression with resize and quality control |
-| **Frame dropping** | Automatically drops frames for high-fps sources to reduce output size |
+| **Frame dropping** | Drops frames for high-fps sources to reduce output size. Adjustable with `fps` |
 | **Auto-scaling** | Respects aspect ratio — set `maxSize` and let the encoder handle the rest |
 | **Orientation handling** | Correctly preserves portrait and landscape orientation for both images and video |
 | **EXIF preservation** | Copies metadata from source to compressed images |
-| **Audio pass-through** | Copies the audio track without re-encoding — no quality loss |
+| **Audio pass-through** | Copies AAC audio without re-encoding — no quality loss. Other formats are converted to AAC |
 | **Progress tracking** | Real-time progress callbacks from `0.0` to `1.0` |
 | **Cancellation** | Cancel any compression mid-flight with a single function call |
 | **Background support** | iOS background task API keeps compression alive when the app is backgrounded |
@@ -363,9 +416,9 @@ const result = await compress(videoUri, {
 
 | Feature | iOS | Android |
 |---------|:---:|:-------:|
-| H.264 compression | iOS 8+ | API 16+ |
-| HEVC compression | iOS 11+ | API 21+ |
-| Image compression | iOS 8+ | API 16+ |
+| H.264 compression | iOS 15.1+ | API 23+ |
+| HEVC compression | iOS 15.1+ | API 23+, if the device has an HEVC encoder |
+| Image compression | iOS 15.1+ | API 23+ |
 | Progress tracking | Yes | Yes |
 | Cancellation | Yes | Yes |
 | Background task | Yes | Native support |

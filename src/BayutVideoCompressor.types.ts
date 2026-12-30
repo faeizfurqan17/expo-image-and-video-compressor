@@ -49,6 +49,12 @@ export interface CompressOptions {
   speed?: CompressionSpeed;
 
   /**
+   * Maximum output frame rate. Frames are dropped if the source is faster, never added.
+   * Default: 30 on Android, 60 on iOS
+   */
+  fps?: number;
+
+  /**
    * Minimum file size in MB before compression applies.
    * Videos smaller than this will be returned as-is.
    * Default: 0 (always compress)
@@ -63,7 +69,7 @@ export interface CompressOptions {
 
   /**
    * Divider for progress events.
-   * 0 = every frame, 5 = every 5%.
+   * 0 = every 1%, 5 = every 5%.
    * Default: 0
    */
   progressDivider?: number;

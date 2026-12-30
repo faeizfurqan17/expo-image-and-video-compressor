@@ -1,16 +1,25 @@
 package expo.modules.bayutvideocompressor
 
 import android.net.Uri
+import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-import kotlinx.coroutines.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class BayutVideoCompressorModule : Module() {
-    private val activeCompressions = ConcurrentHashMap<String, AtomicBoolean>()
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val sessions = ConcurrentHashMap<String, AtomicBoolean>()
+
+    // Devices only have a few hardware codecs, and a large bitmap takes a lot of memory.
+    // Requests of the same kind are therefore handled one after the other.
+    private val videoLock = Mutex()
+    private val imageLock = Mutex()
 
     override fun definition() = ModuleDefinition {
         Name("BayutVideoCompressor")
@@ -19,86 +28,42 @@ class BayutVideoCompressorModule : Module() {
 
         // MARK: - Compress
 
-        AsyncFunction("compress") { fileUrl: String, options: Map<String, Any?> ->
-            val uuid = options["uuid"] as? String ?: java.util.UUID.randomUUID().toString()
-            val cancelled = AtomicBoolean(false)
-            activeCompressions[uuid] = cancelled
-
+        // Runs on its own thread: the default queue is shared by all Expo modules,
+        // so blocking it would freeze their async functions until the video is done.
+        AsyncFunction("compress") Coroutine { fileUrl: String, options: Map<String, Any?> ->
+            val uuid = options["uuid"] as? String ?: UUID.randomUUID().toString()
+            // May already exist if it was cancelled before it started
+            val cancelled = sessions.getOrPut(uuid) { AtomicBoolean(false) }
             try {
-                val context = appContext.reactContext
-                    ?: throw IllegalStateException("React context not available")
-
-                val config = VideoCompressor.CompressConfig(
-                    maxSize = (options["maxSize"] as? Number)?.toInt() ?: 1080,
-                    bitrate = (options["bitrate"] as? Number)?.toInt() ?: 0,
-                    codec = options["codec"] as? String ?: "h264",
-                    speed = options["speed"] as? String ?: "ultrafast",
-                )
-
-                val minimumFileSize = (options["minimumFileSizeForCompress"] as? Number)?.toDouble() ?: 0.0
-
-                // Resolve input URI
-                val inputUri = Uri.parse(fileUrl)
-
-                // Check minimum file size
-                if (minimumFileSize > 0) {
-                    val fileSize = getFileSizeFromUri(inputUri)
-                    if (fileSize <= minimumFileSize * 1024 * 1024) {
-                        return@AsyncFunction fileUrl
-                    }
+                withContext(Dispatchers.IO) {
+                    videoLock.withLock { compressVideo(fileUrl, options, uuid, cancelled) }
                 }
-
-                // Create temp output file
-                val outputFile = File(context.cacheDir, "compressed_${uuid}.mp4")
-
-                val compressor = VideoCompressor(context)
-                val result = compressor.compress(
-                    inputUri = inputUri,
-                    outputFile = outputFile,
-                    config = config,
-                    cancelled = cancelled,
-                    listener = object : VideoCompressor.ProgressListener {
-                        override fun onProgress(progress: Float) {
-                            sendEvent("onCompressProgress", mapOf(
-                                "progress" to progress,
-                                "uuid" to uuid
-                            ))
-                        }
-                    }
-                )
-
-                activeCompressions.remove(uuid)
-                "file://$result"
-            } catch (e: InterruptedException) {
-                activeCompressions.remove(uuid)
-                throw e
-            } catch (e: Exception) {
-                activeCompressions.remove(uuid)
-                throw e
+            } finally {
+                sessions.remove(uuid)
             }
         }
 
         // MARK: - Image Compress
 
-        AsyncFunction("image_compress") { value: String, options: Map<String, Any?> ->
+        AsyncFunction("image_compress") Coroutine { value: String, options: Map<String, Any?> ->
             val context = appContext.reactContext
                 ?: throw IllegalStateException("React context not available")
-
             val config = ImageCompressor.ImageCompressConfig(
-                maxWidth = (options["maxWidth"] as? Number)?.toInt() ?: 1280,
-                maxHeight = (options["maxHeight"] as? Number)?.toInt() ?: 1280,
+                maxWidth = options.positiveInt("maxWidth") ?: 1280,
+                maxHeight = options.positiveInt("maxHeight") ?: 1280,
                 quality = (options["quality"] as? Number)?.toFloat() ?: 0.8f,
                 output = options["output"] as? String ?: "jpg",
                 input = options["input"] as? String ?: "uri",
             )
-
-            ImageCompressor.compress(value, config, context.cacheDir)
+            withContext(Dispatchers.IO) {
+                imageLock.withLock { ImageCompressor.compress(context, value, config) }
+            }
         }
 
         // MARK: - Cancel
 
         Function("cancel") { uuid: String ->
-            activeCompressions[uuid]?.set(true)
+            sessions.getOrPut(uuid) { AtomicBoolean(false) }.set(true)
         }
 
         // MARK: - Get Metadata
@@ -108,7 +73,7 @@ class BayutVideoCompressorModule : Module() {
                 ?: throw IllegalStateException("React context not available")
 
             val retriever = android.media.MediaMetadataRetriever()
-            val uri = Uri.parse(fileUrl)
+            val uri = parseFileUri(fileUrl)
 
             try {
                 // file:// URIs need setDataSource(path), content:// URIs need setDataSource(context, uri)
@@ -149,6 +114,37 @@ class BayutVideoCompressorModule : Module() {
             // No-op on Android
         }
     }
+
+    private fun compressVideo(
+        fileUrl: String, options: Map<String, Any?>, uuid: String, cancelled: AtomicBoolean,
+    ): String {
+        val context = appContext.reactContext
+            ?: throw IllegalStateException("React context not available")
+        val inputUri = parseFileUri(fileUrl)
+
+        // `minimumFileSizeForCompress` is in MB
+        val minimumFileSize = (options["minimumFileSizeForCompress"] as? Number)?.toDouble() ?: 0.0
+        if (minimumFileSize > 0 && getFileSizeFromUri(inputUri) <= minimumFileSize * 1024 * 1024) {
+            return fileUrl
+        }
+
+        val config = VideoCompressor.CompressConfig(
+            maxSize = options.positiveInt("maxSize") ?: 1080,
+            bitrate = options.positiveInt("bitrate") ?: 0,
+            codec = options["codec"] as? String ?: "h264",
+            speed = options["speed"] as? String ?: "ultrafast",
+            fps = options.positiveInt("fps") ?: 0,
+            progressDivider = options.positiveInt("progressDivider") ?: 0,
+        )
+        val outputFile = File(context.cacheDir, "compressed_${UUID.randomUUID()}.mp4")
+        val result = VideoCompressor(context).compress(inputUri, outputFile, config, cancelled) { progress ->
+            sendEvent("onCompressProgress", mapOf("progress" to progress, "uuid" to uuid))
+        }
+        return "file://$result"
+    }
+
+    private fun Map<String, Any?>.positiveInt(key: String): Int? =
+        (this[key] as? Number)?.toInt()?.takeIf { it > 0 }
 
     private fun getFileSizeFromUri(uri: Uri): Long {
         if (uri.scheme == "file") {
